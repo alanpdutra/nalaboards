@@ -1,0 +1,67 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+}
+
+model WorkItem {
+  id            Int      @id @default(autoincrement())
+  adoId         Int      @unique @map("ado_id")
+  project       String
+  team          String?
+  iteration     String?
+  workItemType  String   @map("work_item_type")
+  title         String
+  state         String?
+  assignedTo    String?  @map("assigned_to")
+  remainingWork Float?   @map("remaining_work")
+  effort        Float?
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  changes       WorkItemChange[]
+
+  @@index([project])
+  @@index([team])
+  @@index([iteration])
+  @@index([updatedAt])
+  @@map("work_items")
+}
+
+model WorkItemChange {
+  id         Int      @id @default(autoincrement())
+  workItemId Int      @map("work_item_id")
+  fieldName  String   @map("field_name")
+  oldValue   String?  @map("old_value")
+  newValue   String?  @map("new_value")
+  changedBy  String   @map("changed_by")
+  changedAt  DateTime @map("changed_at")
+  changeType String   @map("change_type")
+
+  workItem   WorkItem @relation(fields: [workItemId], references: [id])
+
+  @@index([workItemId])
+  @@index([fieldName])
+  @@index([changedAt])
+  @@index([changedBy])
+  @@map("work_item_changes")
+}
+
+model MonitoringConfig {
+  id             Int      @id @default(autoincrement())
+  organization   String
+  patToken       String   @map("pat_token")
+  selectedProjects String? @map("selected_projects")
+  selectedTeams    String? @map("selected_teams")
+  selectedIterations String? @map("selected_iterations")
+  monitoredFields  String? @map("monitored_fields")
+  workItemTypes    String? @map("work_item_types")
+  pollingInterval  Int      @default(900) @map("polling_interval")
+  lastPoll         DateTime? @map("last_poll")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @default(now()) @updatedAt @map("updated_at")
+
+  @@map("monitoring_config")
+}
