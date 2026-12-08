@@ -1,95 +1,92 @@
-import { Router, type Request, type Response } from 'express'
-import { adoService } from '../services/ado.js'
-import { prisma } from '../lib/prisma.js'
+import { Router, type Request, type Response } from 'express';
+import { prisma } from '../lib/prisma.js';
+import { queryParam, sendError } from '../lib/http.js';
+import { adoService } from '../services/ado.js';
 
-const router = Router()
+const router = Router();
+
+interface Credentials {
+  organization: string;
+  patToken: string;
+}
 
 // The browser never receives the stored PAT, so fall back to the saved config
 // whenever the request doesn't carry its own credentials (e.g. while validating a new PAT).
-async function resolveCredentials(query: any) {
-    let { organization, patToken } = query;
-    if (!organization || !patToken) {
-        const config = await prisma.monitoringConfig.findFirst();
-        organization = organization || config?.organization;
-        patToken = patToken || config?.patToken;
-    }
-    return { ...query, organization, patToken };
+async function credentials(req: Request, res: Response): Promise<Credentials | null> {
+  let organization = queryParam(req, 'organization');
+  let patToken = queryParam(req, 'patToken');
+  if (!organization || !patToken) {
+    const config = await prisma.monitoringConfig.findFirst();
+    organization ??= config?.organization;
+    patToken ??= config?.patToken;
+  }
+  if (!organization || !patToken) {
+    res.status(400).json({ error: 'Missing credentials' });
+    return null;
+  }
+  return { organization, patToken };
 }
 
-router.get('/projects', async (req: Request, res: Response): Promise<void> => {
-    const { organization, patToken } = await resolveCredentials(req.query);
-    if (!organization || !patToken) {
-        res.status(400).json({ error: 'Missing credentials' });
-        return;
-    }
-    try {
-        const projects = await adoService.getProjects(organization, patToken);
-        res.json({ projects });
-    } catch (e: any) {
-        res.status(500).json({ error: e.message });
-    }
+function required(req: Request, res: Response, ...names: string[]): string[] | null {
+  const values = names.map(name => queryParam(req, name));
+  if (values.some(v => v === undefined)) {
+    res.status(400).json({ error: `Missing params: ${names.join(', ')}` });
+    return null;
+  }
+  return values as string[];
+}
+
+router.get('/projects', async (req, res) => {
+  const creds = await credentials(req, res);
+  if (!creds) return;
+  try {
+    res.json({ projects: await adoService.getProjects(creds.organization, creds.patToken) });
+  } catch (error) {
+    sendError(res, error);
+  }
 });
 
-router.get('/teams', async (req: Request, res: Response): Promise<void> => {
-    const { organization, patToken, projectId } = await resolveCredentials(req.query);
-    if (!organization || !patToken || !projectId) {
-         res.status(400).json({ error: 'Missing params' });
-         return;
-    }
-    try {
-        const teams = await adoService.getTeams(organization, projectId, patToken);
-        res.json({ teams });
-    } catch (e: any) {
-        res.status(500).json({ error: e.message });
-    }
+router.get('/teams', async (req, res) => {
+  const creds = await credentials(req, res);
+  const params = creds && required(req, res, 'projectId');
+  if (!creds || !params) return;
+  try {
+    res.json({ teams: await adoService.getTeams(creds.organization, params[0], creds.patToken) });
+  } catch (error) {
+    sendError(res, error);
+  }
 });
 
-router.get('/iterations', async (req: Request, res: Response): Promise<void> => {
-    const { organization, patToken, project, team } = await resolveCredentials(req.query);
-     if (!organization || !patToken || !project || !team) {
-         res.status(400).json({ error: 'Missing params' });
-         return;
-    }
-    try {
-        const iterations = await adoService.getIterations(organization, project, team, patToken);
-        res.json({ iterations });
-    } catch (e: any) {
-        res.status(500).json({ error: e.message });
-    }
+router.get('/iterations', async (req, res) => {
+  const creds = await credentials(req, res);
+  const params = creds && required(req, res, 'project', 'team');
+  if (!creds || !params) return;
+  const [project, team] = params;
+  try {
+    res.json({ iterations: await adoService.getIterations(creds.organization, project, team, creds.patToken) });
+  } catch (error) {
+    sendError(res, error);
+  }
 });
 
-router.get('/work-items/:id', async (req: Request, res: Response): Promise<void> => {
-    const { id } = req.params;
-    const { organization, patToken } = await resolveCredentials(req.query);
-    
-    if (!organization || !patToken) {
-        res.status(400).json({ error: 'Missing credentials' });
-        return;
-    }
-
-    try {
-        const item = await adoService.getWorkItem(organization, Number(id), patToken);
-        res.json(item);
-    } catch (e: any) {
-        res.status(500).json({ error: e.message });
-    }
+router.get('/work-items/:id', async (req, res) => {
+  const creds = await credentials(req, res);
+  if (!creds) return;
+  try {
+    res.json(await adoService.getWorkItem(creds.organization, Number(req.params.id), creds.patToken));
+  } catch (error) {
+    sendError(res, error);
+  }
 });
 
-router.get('/work-items/:id/updates', async (req: Request, res: Response): Promise<void> => {
-    const { id } = req.params;
-    const { organization, patToken } = await resolveCredentials(req.query);
-    
-    if (!organization || !patToken) {
-        res.status(400).json({ error: 'Missing credentials' });
-        return;
-    }
-
-    try {
-        const updates = await adoService.getWorkItemUpdates(organization, Number(id), patToken);
-        res.json(updates);
-    } catch (e: any) {
-        res.status(500).json({ error: e.message });
-    }
+router.get('/work-items/:id/updates', async (req, res) => {
+  const creds = await credentials(req, res);
+  if (!creds) return;
+  try {
+    res.json(await adoService.getWorkItemUpdates(creds.organization, Number(req.params.id), creds.patToken));
+  } catch (error) {
+    sendError(res, error);
+  }
 });
 
 export default router;

@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react';
 import { useForm } from 'react-hook-form';
-import { useNavigate } from 'react-router-dom';
 import api from '@/lib/api';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card';
-import { Loader2, ArrowLeft, Edit2, Save, Trash2, AlertTriangle } from 'lucide-react';
+import { Loader2, Edit2, Save, Trash2, AlertTriangle } from 'lucide-react';
+import { parseList, type AdoIteration, type AdoProject, type AdoTeam, type ConfiguredTeam, type MonitoringConfig } from '@/types';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -19,26 +19,39 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 
+interface FormValues {
+  organization: string;
+  patToken: string;
+  selectedProjects: string[];
+  selectedTeams: string[];
+  selectedIterations: string[];
+  monitoredFields: string;
+  workItemTypes: string;
+  pollingInterval: number;
+}
+
+const splitCsv = (value: string) => value.split(',').map(s => s.trim()).filter(Boolean);
+const asArray = (value: string[] | string) => (Array.isArray(value) ? value : [value].filter(Boolean));
+
 export default function Config() {
-  const navigate = useNavigate();
   const [loading, setLoading] = useState(false);
   const [validating, setValidating] = useState(false);
   const [clearing, setClearing] = useState(false);
-  const [projects, setProjects] = useState<any[]>([]);
-  const [teams, setTeams] = useState<any[]>([]);
-  const [iterations, setIterations] = useState<any[]>([]);
+  const [projects, setProjects] = useState<AdoProject[]>([]);
+  const [teams, setTeams] = useState<ConfiguredTeam[]>([]);
+  const [iterations, setIterations] = useState<AdoIteration[]>([]);
   const [isEditing, setIsEditing] = useState(true);
   const [hasConfig, setHasConfig] = useState(false);
   // The API never returns the PAT; this only tells us one is saved server-side
   const [hasStoredPat, setHasStoredPat] = useState(false);
   
-  const { register, handleSubmit, watch, setValue, getValues } = useForm({
+  const { register, handleSubmit, watch, setValue, getValues } = useForm<FormValues>({
     defaultValues: {
       organization: '',
       patToken: '',
-      selectedProjects: [] as string[],
-      selectedTeams: [] as string[], 
-      selectedIterations: [] as string[],
+      selectedProjects: [],
+      selectedTeams: [],
+      selectedIterations: [],
       monitoredFields: 'System.State,System.AssignedTo,Microsoft.VSTS.Scheduling.RemainingWork,Microsoft.VSTS.Scheduling.Effort',
       workItemTypes: 'User Story,Bug,Task',
       pollingInterval: 300
@@ -53,51 +66,20 @@ export default function Config() {
 
   useEffect(() => {
     // Load config
-    api.get('/config').then(res => {
-      if (res.data && res.data.organization) {
+    api.get<MonitoringConfig | null>('/config').then(({ data: d }) => {
+      if (d && d.organization) {
         setHasConfig(true);
         setIsEditing(false);
-        const d = res.data;
-        if (d.organization) setValue('organization', d.organization);
-        setHasStoredPat(!!d.hasPatToken);
-        
-        try {
-            if (d.selectedProjects) {
-                const parsed = JSON.parse(d.selectedProjects);
-                setValue('selectedProjects', Array.isArray(parsed) ? parsed : []);
-            }
-        } catch (e) { console.error(e); }
-
-        try {
-            if (d.selectedTeams) {
-                const parsed = JSON.parse(d.selectedTeams);
-                setValue('selectedTeams', Array.isArray(parsed) ? parsed : []);
-            }
-        } catch (e) { console.error(e); }
-
-        try {
-            if (d.selectedIterations) {
-                const parsed = JSON.parse(d.selectedIterations);
-                setValue('selectedIterations', Array.isArray(parsed) ? parsed : []);
-            }
-        } catch (e) { console.error(e); }
-
-        try {
-            if (d.monitoredFields) {
-                const parsed = JSON.parse(d.monitoredFields);
-                setValue('monitoredFields', Array.isArray(parsed) ? parsed.join(',') : d.monitoredFields);
-            }
-        } catch (e) { setValue('monitoredFields', d.monitoredFields); }
-
-        try {
-            if (d.workItemTypes) {
-                const parsed = JSON.parse(d.workItemTypes);
-                setValue('workItemTypes', Array.isArray(parsed) ? parsed.join(',') : d.workItemTypes);
-            }
-        } catch (e) { setValue('workItemTypes', d.workItemTypes); }
-
+        setValue('organization', d.organization);
+        setHasStoredPat(d.hasPatToken);
+        setValue('selectedProjects', parseList(d.selectedProjects));
+        setValue('selectedTeams', parseList(d.selectedTeams));
+        setValue('selectedIterations', parseList(d.selectedIterations));
+        // Older configs may hold a plain comma separated string instead of a JSON list.
+        if (d.monitoredFields) setValue('monitoredFields', parseList(d.monitoredFields).join(',') || d.monitoredFields);
+        if (d.workItemTypes) setValue('workItemTypes', parseList(d.workItemTypes).join(',') || d.workItemTypes);
         if (d.pollingInterval) setValue('pollingInterval', d.pollingInterval);
-        
+
         // Initial fetch of projects
         if (d.organization && d.hasPatToken) {
              fetchProjects(d.organization);
@@ -110,14 +92,14 @@ export default function Config() {
   useEffect(() => {
       if (selectedProjects.length > 0 && projects.length > 0 && canQueryAdo) {
           const fetchTeams = async () => {
-              const allTeams: any[] = [];
+              const allTeams: ConfiguredTeam[] = [];
               for (const projName of selectedProjects) {
                   const proj = projects.find(p => p.name === projName);
                   if (proj) {
                       try {
-                          const res = await api.get('/ado/teams', { params: { organization: org, patToken: pat || undefined, projectId: proj.id } });
+                          const res = await api.get<{ teams: AdoTeam[] }>('/ado/teams', { params: { organization: org, patToken: pat || undefined, projectId: proj.id } });
                           // Add project context to team
-                          const projTeams = res.data.teams.map((t: any) => ({ ...t, projectName: projName }));
+                          const projTeams = res.data.teams.map(t => ({ ...t, projectName: projName }));
                           allTeams.push(...projTeams);
                       } catch (e) { console.error(`Error fetching teams for ${projName}`, e); }
                   }
@@ -134,12 +116,12 @@ export default function Config() {
   useEffect(() => {
       if (selectedTeams.length > 0 && teams.length > 0 && canQueryAdo) {
           const fetchIterations = async () => {
-              const allIterations: any[] = [];
+              const allIterations: AdoIteration[] = [];
               for (const teamId of selectedTeams) {
                   const team = teams.find(t => t.id === teamId);
                   if (team) {
                       try {
-                          const res = await api.get('/ado/iterations', { 
+                          const res = await api.get<{ iterations: AdoIteration[] }>('/ado/iterations', { 
                               params: { organization: org, patToken: pat || undefined, project: team.projectName, team: team.id } 
                           });
                           allIterations.push(...res.data.iterations);
@@ -172,7 +154,7 @@ export default function Config() {
 
   const fetchProjects = async (organization: string, patToken?: string) => {
     try {
-        const res = await api.get('/ado/projects', { params: { organization, patToken } });
+        const res = await api.get<{ projects: AdoProject[] }>('/ado/projects', { params: { organization, patToken } });
         setProjects(res.data.projects);
     } catch (e) {
         console.error(e);
@@ -191,16 +173,16 @@ export default function Config() {
       }
   };
 
-  const onSubmit = async (data: any) => {
+  const onSubmit = async (data: FormValues) => {
       setLoading(true);
-      
       const finalData = {
           ...data,
-          monitoredFields: data.monitoredFields.split(',').map((s: string) => s.trim()),
-          workItemTypes: data.workItemTypes.split(',').map((s: string) => s.trim()),
-          selectedProjects: Array.isArray(data.selectedProjects) ? data.selectedProjects : [data.selectedProjects].filter(Boolean),
-          selectedTeams: Array.isArray(data.selectedTeams) ? data.selectedTeams : [data.selectedTeams].filter(Boolean),
-          selectedIterations: Array.isArray(data.selectedIterations) ? data.selectedIterations : [data.selectedIterations].filter(Boolean)
+          monitoredFields: splitCsv(data.monitoredFields),
+          workItemTypes: splitCsv(data.workItemTypes),
+          // a single checked checkbox comes back from react-hook-form as a string
+          selectedProjects: asArray(data.selectedProjects),
+          selectedTeams: asArray(data.selectedTeams),
+          selectedIterations: asArray(data.selectedIterations),
       };
       
       try {

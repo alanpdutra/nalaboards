@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Button } from '@/components/ui/button';
@@ -6,10 +6,14 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
 import { Separator } from '@/components/ui/separator';
-import { Loader2, ExternalLink, Maximize2, Minimize2, AlertCircle, Clock } from 'lucide-react';
+import { Loader2, ExternalLink, Maximize2, Minimize2, AlertCircle } from 'lucide-react';
 import api from '@/lib/api';
 import { format } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
+import type { AdoFieldValue, AdoIdentity, AdoWorkItem, AdoWorkItemUpdate } from '@/types';
+
+const display = (value: AdoFieldValue): string =>
+    value !== null && typeof value === 'object' ? value.displayName ?? JSON.stringify(value) : String(value ?? '');
 
 interface WorkItemPreviewModalProps {
     isOpen: boolean;
@@ -21,76 +25,80 @@ interface WorkItemPreviewModalProps {
 
 export function WorkItemPreviewModal({ isOpen, onClose, workItemId, organization, project }: WorkItemPreviewModalProps) {
     const [loading, setLoading] = useState(false);
-    const [item, setItem] = useState<any>(null);
-    const [historyItems, setHistoryItems] = useState<any[]>([]);
+    const [item, setItem] = useState<AdoWorkItem | null>(null);
+    const [historyItems, setHistoryItems] = useState<AdoWorkItemUpdate[]>([]);
     const [loadingHistory, setLoadingHistory] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [isMaximized, setIsMaximized] = useState(false);
     const [activeTab, setActiveTab] = useState("details");
 
-    useEffect(() => {
-        if (isOpen && workItemId) {
-            fetchDetails();
-            setHistoryItems([]); // Reset history on new item
-        } else {
-            setItem(null);
-            setError(null);
-            setHistoryItems([]);
-        }
-    }, [isOpen, workItemId]);
-
-    useEffect(() => {
-        if (activeTab === 'history' && item && historyItems.length === 0) {
-            fetchHistory();
-        }
-    }, [activeTab, item]);
-
-    const fetchDetails = async () => {
+    const fetchDetails = useCallback(async () => {
         setLoading(true);
         setError(null);
         try {
-            const res = await api.get(`/ado/work-items/${workItemId}`, {
-                params: { organization }
-            });
-            setItem(res.data);
-        } catch (e: any) {
-            console.error(e);
+            const { data } = await api.get<AdoWorkItem>(`/ado/work-items/${workItemId}`, { params: { organization } });
+            setItem(data);
+        } catch (err) {
+            console.error('Failed to load work item', err);
             setError("Failed to load work item details. Access might be restricted.");
         } finally {
             setLoading(false);
         }
-    };
+    }, [workItemId, organization]);
 
-    const fetchHistory = async () => {
+    const fetchHistory = useCallback(async () => {
         setLoadingHistory(true);
         try {
-            const res = await api.get(`/ado/work-items/${workItemId}/updates`, {
-                params: { organization }
+            const { data } = await api.get<AdoWorkItemUpdate[]>(`/ado/work-items/${workItemId}/updates`, {
+                params: { organization },
             });
-            setHistoryItems(res.data);
-        } catch (e: any) {
-            console.error(e);
+            setHistoryItems(data);
+        } catch (err) {
+            console.error('Failed to load work item history', err);
         } finally {
             setLoadingHistory(false);
         }
-    };
-// ...
+    }, [workItemId, organization]);
 
-    const formatDateTime = (dateStr: string) => {
+    useEffect(() => {
+        setHistoryItems([]);
+        if (isOpen && workItemId) {
+            fetchDetails();
+        } else {
+            setItem(null);
+            setError(null);
+        }
+    }, [isOpen, workItemId, fetchDetails]);
+
+    const historyLoaded = historyItems.length > 0;
+    useEffect(() => {
+        if (activeTab === 'history' && item && !historyLoaded) fetchHistory();
+    }, [activeTab, item, historyLoaded, fetchHistory]);
+
+    /** Field as display text ("" when empty). Identities show their display name. */
+    const text = (name: string): string => {
+        const value = item?.fields[name];
+        if (value === null || value === undefined) return '';
+        return typeof value === 'object' ? value.displayName ?? '' : String(value);
+    };
+
+    const person = (name: string): AdoIdentity | undefined => {
+        const value = item?.fields[name];
+        return value && typeof value === 'object' ? value : undefined;
+    };
+
+
+    const formatDateTime = (dateStr: string | undefined) => {
         if (!dateStr) return "-";
         return format(new Date(dateStr), "dd/MM/yy HH:mm", { locale: ptBR });
     };
 
-    const getInitials = (name: string) => {
+    const getInitials = (name: string | undefined) => {
         return name?.split(' ').map(n => n[0]).join('').substring(0, 2).toUpperCase() || '??';
     };
 
-    const renderField = (label: string, value: any) => {
-        if (!value) return null;
-        let displayValue = value;
-        if (typeof value === 'object') {
-            displayValue = value.displayName || value.name || JSON.stringify(value);
-        }
+    const renderField = (label: string, displayValue: string) => {
+        if (!displayValue) return null;
         return (
             <div className="flex flex-col gap-1 mb-4">
                 <span className="text-xs font-medium text-muted-foreground uppercase">{label}</span>
@@ -107,11 +115,11 @@ export function WorkItemPreviewModal({ isOpen, onClose, workItemId, organization
                 <DialogHeader className="p-4 border-b flex flex-row items-center justify-between space-y-0">
                     <div className="flex flex-col gap-1 pr-8">
                         <DialogTitle className="flex items-center gap-2 text-lg">
-                            {item?.fields?.['System.WorkItemType'] && (
-                                <Badge variant="outline">{item.fields['System.WorkItemType']}</Badge>
+                            {text('System.WorkItemType') && (
+                                <Badge variant="outline">{text('System.WorkItemType')}</Badge>
                             )}
                             <span className="truncate">
-                                {item ? `${item.fields['System.Title']}` : `Loading Item #${workItemId}...`}
+                                {item ? `${text('System.Title')}` : `Loading Item #${workItemId}...`}
                             </span>
                         </DialogTitle>
                         <DialogDescription>
@@ -161,16 +169,16 @@ export function WorkItemPreviewModal({ isOpen, onClose, workItemId, organization
                                                 <h3 className="text-sm font-semibold text-muted-foreground">Description</h3>
                                                 <div 
                                                     className="prose dark:prose-invert max-w-none text-sm border rounded-md p-4 bg-background min-h-[100px]"
-                                                    dangerouslySetInnerHTML={{ __html: item.fields['System.Description'] || '<span class="text-muted-foreground italic">No description provided.</span>' }}
+                                                    dangerouslySetInnerHTML={{ __html: text('System.Description') || '<span class="text-muted-foreground italic">No description provided.</span>' }}
                                                 />
                                             </div>
                                             
-                                            {item.fields['Microsoft.VSTS.Common.AcceptanceCriteria'] && (
+                                            {text('Microsoft.VSTS.Common.AcceptanceCriteria') && (
                                                 <div className="space-y-2">
                                                     <h3 className="text-sm font-semibold text-muted-foreground">Acceptance Criteria</h3>
                                                     <div 
                                                         className="prose dark:prose-invert max-w-none text-sm border rounded-md p-4 bg-background"
-                                                        dangerouslySetInnerHTML={{ __html: item.fields['Microsoft.VSTS.Common.AcceptanceCriteria'] }}
+                                                        dangerouslySetInnerHTML={{ __html: text('Microsoft.VSTS.Common.AcceptanceCriteria') }}
                                                     />
                                                 </div>
                                             )}
@@ -180,10 +188,10 @@ export function WorkItemPreviewModal({ isOpen, onClose, workItemId, organization
                                         <div className="space-y-6 border-l pl-6">
                                             <div>
                                                 <h3 className="text-sm font-semibold mb-4">Status</h3>
-                                                {renderField('State', item.fields['System.State'])}
-                                                {renderField('Reason', item.fields['System.Reason'])}
-                                                {renderField('Area Path', item.fields['System.AreaPath'])}
-                                                {renderField('Iteration', item.fields['System.IterationPath'])}
+                                                {renderField('State', text('System.State'))}
+                                                {renderField('Reason', text('System.Reason'))}
+                                                {renderField('Area Path', text('System.AreaPath'))}
+                                                {renderField('Iteration', text('System.IterationPath'))}
                                             </div>
                                             
                                             <Separator />
@@ -193,22 +201,22 @@ export function WorkItemPreviewModal({ isOpen, onClose, workItemId, organization
                                                 <div className="flex flex-col gap-4">
                                                     <div className="flex items-center gap-3">
                                                         <Avatar className="h-8 w-8">
-                                                            <AvatarImage src={item.fields['System.AssignedTo']?.imageUrl} />
-                                                            <AvatarFallback>{getInitials(item.fields['System.AssignedTo']?.displayName)}</AvatarFallback>
+                                                            <AvatarImage src={person('System.AssignedTo')?.imageUrl} />
+                                                            <AvatarFallback>{getInitials(person('System.AssignedTo')?.displayName)}</AvatarFallback>
                                                         </Avatar>
                                                         <div className="flex flex-col">
                                                             <span className="text-xs font-medium text-muted-foreground uppercase">Assigned To</span>
-                                                            <span className="text-sm font-medium">{item.fields['System.AssignedTo']?.displayName || 'Unassigned'}</span>
+                                                            <span className="text-sm font-medium">{person('System.AssignedTo')?.displayName || 'Unassigned'}</span>
                                                         </div>
                                                     </div>
                                                     <div className="flex items-center gap-3">
                                                         <Avatar className="h-8 w-8">
-                                                            <AvatarImage src={item.fields['System.CreatedBy']?.imageUrl} />
-                                                            <AvatarFallback>{getInitials(item.fields['System.CreatedBy']?.displayName)}</AvatarFallback>
+                                                            <AvatarImage src={person('System.CreatedBy')?.imageUrl} />
+                                                            <AvatarFallback>{getInitials(person('System.CreatedBy')?.displayName)}</AvatarFallback>
                                                         </Avatar>
                                                         <div className="flex flex-col">
                                                             <span className="text-xs font-medium text-muted-foreground uppercase">Created By</span>
-                                                            <span className="text-sm font-medium">{item.fields['System.CreatedBy']?.displayName}</span>
+                                                            <span className="text-sm font-medium">{person('System.CreatedBy')?.displayName}</span>
                                                         </div>
                                                     </div>
                                                 </div>
@@ -218,14 +226,14 @@ export function WorkItemPreviewModal({ isOpen, onClose, workItemId, organization
 
                                             <div>
                                                 <h3 className="text-sm font-semibold mb-4">Planning</h3>
-                                                {renderField('Effort', item.fields['Microsoft.VSTS.Scheduling.Effort'] || item.fields['Microsoft.VSTS.Scheduling.StoryPoints'])}
-                                                {renderField('Remaining Work', item.fields['Microsoft.VSTS.Scheduling.RemainingWork'])}
-                                                {renderField('Priority', item.fields['Microsoft.VSTS.Common.Priority'])}
+                                                {renderField('Effort', text('Microsoft.VSTS.Scheduling.Effort') || text('Microsoft.VSTS.Scheduling.StoryPoints'))}
+                                                {renderField('Remaining Work', text('Microsoft.VSTS.Scheduling.RemainingWork'))}
+                                                {renderField('Priority', text('Microsoft.VSTS.Common.Priority'))}
                                             </div>
                                             
                                             <div className="pt-4 text-xs text-muted-foreground">
-                                                Created: {formatDateTime(item.fields['System.CreatedDate'])}<br/>
-                                                Updated: {formatDateTime(item.fields['System.ChangedDate'])}
+                                                Created: {formatDateTime(text('System.CreatedDate'))}<br/>
+                                                Updated: {formatDateTime(text('System.ChangedDate'))}
                                             </div>
                                         </div>
                                     </div>
@@ -244,7 +252,7 @@ export function WorkItemPreviewModal({ isOpen, onClose, workItemId, organization
                                             <div className="text-center py-8 text-muted-foreground">No history found.</div>
                                         ) : (
                                             <div className="space-y-6">
-                                                {historyItems.map((update: any) => (
+                                                {historyItems.map(update => (
                                                     <div key={update.id} className="flex gap-4">
                                                         <div className="flex flex-col items-center">
                                                             <div className="w-2 h-2 rounded-full bg-primary mt-2" />
@@ -260,7 +268,7 @@ export function WorkItemPreviewModal({ isOpen, onClose, workItemId, organization
                                                             </div>
                                                             {update.fields && Object.keys(update.fields).length > 0 && (
                                                                 <div className="bg-muted/30 rounded-md p-3 text-sm space-y-2 border">
-                                                                    {Object.entries(update.fields).map(([key, value]: [string, any]) => (
+                                                                    {Object.entries(update.fields).map(([key, value]) => (
                                                                         <div key={key} className="grid grid-cols-[1fr,2fr] gap-2">
                                                                             <span className="font-medium text-xs text-muted-foreground truncate" title={key}>
                                                                                 {key.replace('System.', '').replace('Microsoft.VSTS.', '')}:
@@ -268,11 +276,11 @@ export function WorkItemPreviewModal({ isOpen, onClose, workItemId, organization
                                                                             <div className="flex flex-col text-xs">
                                                                                 {value.oldValue !== undefined && (
                                                                                     <span className="text-destructive line-through opacity-70 mb-0.5">
-                                                                                        {typeof value.oldValue === 'object' ? JSON.stringify(value.oldValue) : String(value.oldValue)}
+                                                                                        {display(value.oldValue)}
                                                                                     </span>
                                                                                 )}
                                                                                 <span className="text-green-600 font-medium">
-                                                                                    {typeof value.newValue === 'object' ? JSON.stringify(value.newValue) : String(value.newValue)}
+                                                                                    {display(value.newValue)}
                                                                                 </span>
                                                                             </div>
                                                                         </div>

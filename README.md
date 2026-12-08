@@ -4,6 +4,14 @@ Painel que acompanha as mudanças nos **Work Items do Azure DevOps (Boards)**. D
 
 O projeto inclui um **Azure DevOps simulado**, então dá para rodar tudo e testar sem conta no Azure e sem token.
 
+![Dashboard com as mudanças das sprints](docs/screenshots/dashboard.png)
+
+| Todas as mudanças, com filtros e ordenação | Detalhes do item, buscados ao vivo no Azure |
+|---|---|
+| ![Tela de mudanças](docs/screenshots/mudancas.png) | ![Detalhes do item](docs/screenshots/detalhes-do-item.png) |
+
+As capturas usam o Azure DevOps simulado, com nomes e dados fictícios.
+
 ## Funcionalidades
 
 - **Configuração** (`/config`): organização e PAT do Azure DevOps, com validação; seleção de projetos, times e sprints; campos monitorados (estado, responsável, horas restantes, esforço…); tipos de item (PBI, Task, Bug…); intervalo de sincronização.
@@ -92,6 +100,9 @@ Os testes sobem o Azure simulado numa porta livre e usam um banco temporário (`
 - erro de credencial devolvido ao usuário, e espera do intervalo antes de tentar de novo após uma falha;
 - o PAT nunca aparece nas respostas da API;
 - estatísticas do dashboard (mudanças por tipo e atividade por dia).
+- montagem da consulta WIQL, com escape de aspas, mapeamento de area path para time e ordenação das mudanças.
+
+O código passa no ESLint e na checagem de tipos do TypeScript em modo `strict` sem nenhum aviso (`npm run lint` e `npm run check`).
 
 ## Scripts
 
@@ -104,6 +115,7 @@ Os testes sobem o Azure simulado numa porta livre e usam um banco temporário (`
 | `npm test` | Roda os testes |
 | `npm run build` | Checagem de tipos + build de produção do front-end |
 | `npm run lint` | ESLint |
+| `npm run check` | Checagem de tipos (TypeScript) |
 
 ## Variáveis de ambiente
 
@@ -120,12 +132,12 @@ Os testes sobem o Azure simulado numa porta livre e usam um banco temporário (`
 api/
   routes/       rotas Express (config, ado, data, polling, auth, logs)
   services/     cliente da API do Azure (ado.ts), sincronização (polling.ts), logger
-  lib/prisma.ts cliente Prisma
-src/            front-end React (pages/, components/, store/)
+  lib/          Prisma, tratamento de erros e helpers HTTP
+  types/        tipos das respostas da API do Azure DevOps
+src/            front-end React (pages/, components/, hooks/, store/, types.ts)
 prisma/         schema e migrations
 mock-ado/       Azure DevOps simulado (data.ts, server.ts, setup.ts)
-tests/          testes Vitest + Supertest
-boards-analytics/       experimento separado em Laravel (dashboard/comparação), não usado pelo app principal
+tests/          testes Vitest + Supertest (unitários e de integração contra o simulador)
 ```
 
 ## Docker

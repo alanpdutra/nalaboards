@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card';
 import { Loader2, RefreshCw, Filter, ExternalLink, Eye, ChevronLeft, ChevronRight, AlertCircle, ArrowUpDown, ArrowUp, ArrowDown } from 'lucide-react';
@@ -9,22 +9,34 @@ import { ptBR } from 'date-fns/locale';
 import api from '@/lib/api';
 import { WorkItemPreviewModal } from '@/components/WorkItemPreviewModal';
 import { useSearchParams } from 'react-router-dom';
+import { useConfiguredTeams } from '@/hooks/useConfiguredTeams';
+import type { Paginated, WorkItemChange } from '@/types';
 
 interface ChangesTableProps {
     showHeader?: boolean;
     title?: string;
 }
 
+interface FilterOptions {
+    workItems: Option[];
+    changedBy: Option[];
+    types: Option[];
+    fields: Option[];
+}
+
+const LIMIT = 20;
+const joinOrUndefined = (values: string[]) => (values.length > 0 ? values.join(',') : undefined);
+
 export function ChangesTable({ showHeader = true, title = "Recent Changes" }: ChangesTableProps) {
     const [searchParams] = useSearchParams();
-    const [changes, setChanges] = useState<any[]>([]);
+    const { config, teams } = useConfiguredTeams();
+    const [changes, setChanges] = useState<WorkItemChange[]>([]);
     const [loading, setLoading] = useState(false);
-    
+
     // Pagination
     const [page, setPage] = useState(1);
     const [totalPages, setTotalPages] = useState(1);
     const [totalItems, setTotalItems] = useState(0);
-    const LIMIT = 20;
 
     // Sorting
     const [sortBy, setSortBy] = useState<string>('changedAt');
@@ -36,108 +48,57 @@ export function ChangesTable({ showHeader = true, title = "Recent Changes" }: Ch
     const [selectedChangedBy, setSelectedChangedBy] = useState<string[]>([]);
     const [selectedTypes, setSelectedTypes] = useState<string[]>([]);
     const [selectedFields, setSelectedFields] = useState<string[]>([]);
-    
-    // Filter Options
-    const [filterOptions, setFilterOptions] = useState<{
-        workItems: Option[],
-        changedBy: Option[],
-        types: Option[],
-        fields: Option[]
-    }>({ workItems: [], changedBy: [], types: [], fields: [] });
+    const [filterOptions, setFilterOptions] = useState<FilterOptions>({ workItems: [], changedBy: [], types: [], fields: [] });
 
     // Preview Modal
     const [previewItem, setPreviewItem] = useState<{id: number, project: string} | null>(null);
-    const [config, setConfig] = useState<any>(null);
 
     const teamId = searchParams.get('team');
     const iterationPath = searchParams.get('iteration');
 
-    const [teams, setTeams] = useState<any[]>([]);
-
     useEffect(() => {
-        loadConfig();
-        loadOptions();
+        api.get<FilterOptions>('/data/options')
+            .then(({ data }) => { if (data) setFilterOptions(data); })
+            .catch(error => console.error('Failed to load filter options', error));
     }, []);
 
-    useEffect(() => {
-        loadData(page);
-    }, [page, selectedWorkItems, selectedChangedBy, selectedTypes, selectedFields, teamId, iterationPath, sortBy, sortOrder]);
-
-    const loadConfig = async () => {
-        try {
-            const res = await api.get('/config');
-            if (res.data) {
-                setConfig(res.data);
-                
-                // Fetch Teams for display
-                if (res.data.organization && res.data.hasPatToken) {
-                    const projects = JSON.parse(res.data.selectedProjects || '[]');
-                    const selectedTeamIds = JSON.parse(res.data.selectedTeams || '[]');
-
-                    if (projects.length > 0) {
-                        const allTeams = [];
-                        for (const proj of projects) {
-                             const pRes = await api.get('/ado/projects', { params: { organization: res.data.organization } });
-                             const pObj = pRes.data.projects.find((p: any) => p.name === proj);
-                             
-                             if (pObj) {
-                                 const tRes = await api.get('/ado/teams', { params: { organization: res.data.organization, projectId: pObj.id } });
-                                 const relevantTeams = tRes.data.teams.filter((t: any) => selectedTeamIds.includes(t.id));
-                                 allTeams.push(...relevantTeams.map((t: any) => ({...t, projectName: proj})));
-                             }
-                        }
-                        setTeams(allTeams);
-                    }
-                }
-            }
-        } catch (e) { console.error(e); }
-    };
-
-    const loadOptions = async () => {
-        try {
-            const res = await api.get('/data/options');
-            if (res.data) setFilterOptions(res.data);
-        } catch (e) { console.error(e); }
-    };
-
-    const loadData = async (currentPage: number) => {
+    const loadData = useCallback(async () => {
         setLoading(true);
         try {
-            const params: any = { 
-                page: currentPage, 
-                limit: LIMIT,
-                workItemIds: selectedWorkItems.length > 0 ? selectedWorkItems.join(',') : undefined,
-                changedBy: selectedChangedBy.length > 0 ? selectedChangedBy.join(',') : undefined,
-                types: selectedTypes.length > 0 ? selectedTypes.join(',') : undefined,
-                fields: selectedFields.length > 0 ? selectedFields.join(',') : undefined,
-                iteration: iterationPath,
-                team: teamId, // Backend needs to support this
-                sortBy,
-                sortOrder
-            };
-    
-            const res = await api.get('/data/changes', { params });
-    
-            if (res.data.data) {
-                setChanges(res.data.data);
-                setTotalPages(res.data.pagination.pages);
-                setTotalItems(res.data.pagination.total);
-            } else {
-                setChanges(res.data);
-            }
-        } catch (e) {
-            console.error(e);
+            const { data } = await api.get<Paginated<WorkItemChange>>('/data/changes', {
+                params: {
+                    page,
+                    limit: LIMIT,
+                    workItemIds: joinOrUndefined(selectedWorkItems),
+                    changedBy: joinOrUndefined(selectedChangedBy),
+                    types: joinOrUndefined(selectedTypes),
+                    fields: joinOrUndefined(selectedFields),
+                    iteration: iterationPath,
+                    team: teamId,
+                    sortBy,
+                    sortOrder,
+                },
+            });
+            setChanges(data.data);
+            setTotalPages(data.pagination.pages);
+            setTotalItems(data.pagination.total);
+        } catch (error) {
+            console.error('Failed to load changes', error);
         } finally {
             setLoading(false);
         }
-    };
+    }, [page, selectedWorkItems, selectedChangedBy, selectedTypes, selectedFields, teamId, iterationPath, sortBy, sortOrder]);
+
+    useEffect(() => {
+        loadData();
+    }, [loadData]);
 
     const handleSort = (field: string) => {
         if (sortBy === field) {
             setSortOrder(sortOrder === 'asc' ? 'desc' : 'asc');
         } else {
             setSortBy(field);
-            setSortOrder('asc'); // Default to asc for new field? Or desc? Usually asc.
+            setSortOrder('asc');
         }
     };
 
@@ -150,16 +111,14 @@ export function ChangesTable({ showHeader = true, title = "Recent Changes" }: Ch
         return field.replace('System.', '').replace('Microsoft.VSTS.Scheduling.', '');
     };
   
-    const parseValue = (val: string) => {
+    const parseValue = (val: string | null) => {
+        if (!val || !(val.startsWith('{') || val.startsWith('['))) return val;
         try {
-            if (val && (val.startsWith('{') || val.startsWith('['))) {
-                const parsed = JSON.parse(val);
-                if (parsed.displayName) return parsed.displayName;
-                if (parsed.name) return parsed.name;
-                return JSON.stringify(parsed); 
-            }
-        } catch (e) { }
-        return val;
+            const parsed = JSON.parse(val);
+            return parsed.displayName || parsed.name || JSON.stringify(parsed);
+        } catch {
+            return val; // not JSON after all, show as is
+        }
     };
   
     const formatDateTime = (dateStr: string) => {
@@ -261,31 +220,31 @@ export function ChangesTable({ showHeader = true, title = "Recent Changes" }: Ch
                         <table className="w-full text-sm text-left">
                             <thead className="text-xs uppercase bg-muted/50">
                                 <tr>
-                                    <th className="px-6 py-3 font-medium cursor-pointer hover:bg-muted" onClick={() => handleSort('changedAt')}>
+                                    <th className="px-4 py-3 font-medium cursor-pointer hover:bg-muted" onClick={() => handleSort('changedAt')}>
                                         <div className="flex items-center">Time <SortIcon field="changedAt" /></div>
                                     </th>
-                                    <th className="px-6 py-3 font-medium cursor-pointer hover:bg-muted" onClick={() => handleSort('adoId')}>
+                                    <th className="px-4 py-3 font-medium cursor-pointer hover:bg-muted" onClick={() => handleSort('adoId')}>
                                         <div className="flex items-center">Work Item <SortIcon field="adoId" /></div>
                                     </th>
-                                    <th className="px-6 py-3 font-medium cursor-pointer hover:bg-muted" onClick={() => handleSort('team')}>
+                                    <th className="px-4 py-3 font-medium cursor-pointer hover:bg-muted" onClick={() => handleSort('team')}>
                                         <div className="flex items-center">Team <SortIcon field="team" /></div>
                                     </th>
-                                    <th className="px-6 py-3 font-medium cursor-pointer hover:bg-muted" onClick={() => handleSort('iteration')}>
+                                    <th className="px-4 py-3 font-medium cursor-pointer hover:bg-muted" onClick={() => handleSort('iteration')}>
                                         <div className="flex items-center">Sprint <SortIcon field="iteration" /></div>
                                     </th>
-                                    <th className="px-6 py-3 font-medium cursor-pointer hover:bg-muted" onClick={() => handleSort('fieldName')}>
+                                    <th className="px-4 py-3 font-medium cursor-pointer hover:bg-muted" onClick={() => handleSort('fieldName')}>
                                         <div className="flex items-center">Field <SortIcon field="fieldName" /></div>
                                     </th>
-                                    <th className="px-6 py-3 font-medium cursor-pointer hover:bg-muted" onClick={() => handleSort('oldValue')}>
+                                    <th className="px-4 py-3 font-medium cursor-pointer hover:bg-muted" onClick={() => handleSort('oldValue')}>
                                         <div className="flex items-center">Old Value <SortIcon field="oldValue" /></div>
                                     </th>
-                                    <th className="px-6 py-3 font-medium cursor-pointer hover:bg-muted" onClick={() => handleSort('newValue')}>
+                                    <th className="px-4 py-3 font-medium cursor-pointer hover:bg-muted" onClick={() => handleSort('newValue')}>
                                         <div className="flex items-center">New Value <SortIcon field="newValue" /></div>
                                     </th>
-                                    <th className="px-6 py-3 font-medium cursor-pointer hover:bg-muted" onClick={() => handleSort('changedBy')}>
+                                    <th className="px-4 py-3 font-medium cursor-pointer hover:bg-muted" onClick={() => handleSort('changedBy')}>
                                         <div className="flex items-center">Changed By <SortIcon field="changedBy" /></div>
                                     </th>
-                                    <th className="px-6 py-3 font-medium text-right">Action</th>
+                                    <th className="px-4 py-3 font-medium text-right">Action</th>
                                 </tr>
                             </thead>
                             <tbody className="divide-y">
@@ -301,10 +260,10 @@ export function ChangesTable({ showHeader = true, title = "Recent Changes" }: Ch
                                 ) : changes.length > 0 ? (
                                     changes.map(change => (
                                         <tr key={change.id} className="hover:bg-muted/50 transition-colors">
-                                            <td className="px-6 py-4 whitespace-nowrap text-muted-foreground">
+                                            <td className="px-4 py-3 whitespace-nowrap text-muted-foreground">
                                                 {formatDateTime(change.changedAt)}
                                             </td>
-                                            <td className="px-6 py-4">
+                                            <td className="px-4 py-3">
                                                 {change.workItem ? (
                                                     <div className="flex flex-col">
                                                         <span className="font-medium flex items-center gap-1">
@@ -319,22 +278,22 @@ export function ChangesTable({ showHeader = true, title = "Recent Changes" }: Ch
                                                     </div>
                                                 ) : change.workItemId}
                                             </td>
-                                            <td className="px-6 py-4 whitespace-nowrap text-xs text-muted-foreground">
+                                            <td className="px-4 py-3 whitespace-nowrap text-xs text-muted-foreground">
                                                 {change.workItem?.team ? getTeamName(change.workItem.team) : '-'}
                                             </td>
-                                            <td className="px-6 py-4 whitespace-nowrap text-xs text-muted-foreground" title={change.workItem?.iteration}>
+                                            <td className="px-4 py-3 whitespace-nowrap text-xs text-muted-foreground" title={change.workItem?.iteration ?? undefined}>
                                                 {change.workItem?.iteration ? formatIteration(change.workItem.iteration) : '-'}
                                             </td>
-                                            <td className="px-6 py-4 font-mono text-xs">
+                                            <td className="px-4 py-3 font-mono text-xs">
                                                 {formatFieldName(change.fieldName)}
                                             </td>
-                                            <td className="px-6 py-4 text-destructive line-through break-all max-w-[150px] opacity-70 text-xs">
+                                            <td className="px-4 py-3 text-destructive line-through break-words max-w-[150px] min-w-[96px] opacity-70 text-xs">
                                                 {parseValue(change.oldValue)}
                                             </td>
-                                            <td className="px-6 py-4 text-green-600 font-medium break-all max-w-[150px] text-xs">
+                                            <td className="px-4 py-3 text-green-600 font-medium break-words max-w-[150px] min-w-[96px] text-xs">
                                                 {parseValue(change.newValue)}
                                             </td>
-                                            <td className="px-6 py-4">
+                                            <td className="px-4 py-3">
                                                 <div className="flex items-center gap-2">
                                                     <div className="w-6 h-6 rounded-full bg-slate-200 dark:bg-slate-700 flex items-center justify-center text-[10px] font-bold">
                                                         {change.changedBy?.charAt(0).toUpperCase()}
@@ -342,7 +301,7 @@ export function ChangesTable({ showHeader = true, title = "Recent Changes" }: Ch
                                                     <span className="truncate max-w-[100px]" title={change.changedBy}>{change.changedBy}</span>
                                                 </div>
                                             </td>
-                                            <td className="px-6 py-4 text-right">
+                                            <td className="px-4 py-3 text-right">
                                                 {config?.organization && change.workItem && (
                                                     <div className="flex items-center justify-end gap-1">
                                                         <Button 

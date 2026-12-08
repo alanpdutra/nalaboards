@@ -5,7 +5,7 @@ export interface LogEntry {
   timestamp: string;
   type: 'INFO' | 'ERROR' | 'REQUEST';
   message: string;
-  details?: any;
+  details?: { status?: number; duration?: string; error?: string; [key: string]: unknown };
 }
 
 interface LogStore {

@@ -1,24 +1,36 @@
 import { EventEmitter } from 'events';
 
+export type LogType = 'INFO' | 'ERROR' | 'REQUEST';
+
+export interface LogEntry {
+  id: string;
+  timestamp: string;
+  type: LogType;
+  message: string;
+  details?: unknown;
+}
+
+/** Writes to the console and broadcasts each entry to the live log stream (/api/logs/stream). */
 class LoggerService extends EventEmitter {
-  log(type: 'INFO' | 'ERROR' | 'REQUEST', message: string, details?: any) {
-    const logEntry = {
-      id: Date.now().toString() + Math.random().toString().slice(2),
+  private sequence = 0;
+
+  log(type: LogType, message: string, details?: unknown): void {
+    const entry: LogEntry = {
+      id: `${Date.now()}-${++this.sequence}`,
       timestamp: new Date().toISOString(),
       type,
       message,
-      details
+      details,
     };
-    
-    // Also print to console for debugging
-    const prefix = `[${logEntry.timestamp}] [${type}]`;
-    if (type === 'ERROR') {
-        console.error(prefix, message, details ? JSON.stringify(details, null, 2) : '');
-    } else {
-        console.log(prefix, message, details ? JSON.stringify(details) : '');
+
+    if (process.env.NODE_ENV !== 'test') {
+      const prefix = `[${entry.timestamp}] [${type}]`;
+      const extra = details === undefined ? '' : JSON.stringify(details);
+      if (type === 'ERROR') console.error(prefix, message, extra);
+      else console.log(prefix, message, extra);
     }
 
-    this.emit('log', logEntry);
+    this.emit('log', entry);
   }
 }
 

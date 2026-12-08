@@ -1,46 +1,38 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, BarChart, Bar, Cell } from 'recharts';
+import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, BarChart, Bar } from 'recharts';
 import api from '@/lib/api';
-import { Activity, FileText, Users, Zap, ArrowUpRight, ArrowDownRight } from 'lucide-react';
+import { Activity, FileText, Users, Zap } from 'lucide-react';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useSearchParams } from 'react-router-dom';
 
-interface StatsData {
-    totalChanges: number;
-    uniqueWorkItems: number;
-    changesByType: { name: string; value: number }[];
-    changesByDay: { date: string; count: number }[];
-    topContributors: { name: string; count: number }[];
-}
+import type { Stats } from '@/types';
 
 export function DashboardStats() {
     const [searchParams] = useSearchParams();
-    const [stats, setStats] = useState<StatsData | null>(null);
+    const [stats, setStats] = useState<Stats | null>(null);
     const [loading, setLoading] = useState(true);
 
     const teamId = searchParams.get('team');
     const iterationPath = searchParams.get('iteration');
 
-    useEffect(() => {
-        loadStats();
-    }, [teamId, iterationPath]);
-
-    const loadStats = async () => {
+    const loadStats = useCallback(async () => {
         setLoading(true);
         try {
-            const params: any = {};
-            if (teamId) params.team = teamId;
-            if (iterationPath) params.iteration = iterationPath;
-
-            const res = await api.get('/data/stats', { params });
-            setStats(res.data);
-        } catch (e) {
-            console.error("Failed to load stats", e);
+            const { data } = await api.get<Stats>('/data/stats', {
+                params: { team: teamId ?? undefined, iteration: iterationPath ?? undefined },
+            });
+            setStats(data);
+        } catch (error) {
+            console.error('Failed to load stats', error);
         } finally {
             setLoading(false);
         }
-    };
+    }, [teamId, iterationPath]);
+
+    useEffect(() => {
+        loadStats();
+    }, [loadStats]);
 
     if (loading) {
         return <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4 mb-6">

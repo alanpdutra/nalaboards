@@ -1,188 +1,161 @@
 import axios from 'axios';
-import { format } from 'date-fns';
+import { errorMessage, httpBody, httpStatus } from '../lib/errors.js';
+import type {
+  AdoIteration,
+  AdoList,
+  AdoProject,
+  AdoTeam,
+  AdoTeamFieldValues,
+  AdoWorkItem,
+  AdoWorkItemRef,
+  AdoWorkItemUpdate,
+} from '../types/ado.js';
 import { logger } from './logger.js';
 
-const ADO_API_VERSION = '7.1';
+const API_VERSION = '7.1';
+const DETAILS_BATCH_SIZE = 200; // work items API limit per call
 
-// Override with ADO_BASE_URL to point at the local mock (see mock-ado/)
-const adoBaseUrl = () => (process.env.ADO_BASE_URL || 'https://dev.azure.com').replace(/\/$/, '');
+// ADO_BASE_URL points to the simulated Azure DevOps (mock-ado/) in development and tests.
+const baseUrl = () => (process.env.ADO_BASE_URL || 'https://dev.azure.com').replace(/\/$/, '');
+
+/** Quotes a literal for a WIQL query, escaping single quotes. */
+export function wiqlLiteral(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+/** Date in the format WIQL accepts with day precision (MM/dd/yyyy). */
+export function wiqlDate(date: Date): string {
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${month}/${day}/${date.getFullYear()}`;
+}
+
+export function buildChangedItemsQuery(
+  project: string,
+  workItemTypes: string[],
+  iterations: string[],
+  since: Date | null,
+): string {
+  const where = [`[System.TeamProject] = ${wiqlLiteral(project)}`];
+  // ADO rejects a time component in this comparison; the exact timestamp filter is
+  // applied later, revision by revision, in the PollingService.
+  if (since) where.push(`[System.ChangedDate] >= ${wiqlLiteral(wiqlDate(since))}`);
+  if (workItemTypes.length > 0) {
+    where.push(`[System.WorkItemType] IN (${workItemTypes.map(wiqlLiteral).join(',')})`);
+  }
+  if (iterations.length > 0) {
+    where.push(`[System.IterationPath] IN (${iterations.map(wiqlLiteral).join(',')})`);
+  }
+  return (
+    'SELECT [System.Id], [System.ChangedDate], [System.Title] FROM WorkItems ' +
+    `WHERE ${where.join(' AND ')} ORDER BY [System.ChangedDate] DESC`
+  );
+}
 
 export class AdoService {
-  private getAuthHeader(pat: string) {
-    return `Basic ${Buffer.from(`:${pat}`).toString('base64')}`;
+  private headers(pat: string) {
+    return { Authorization: `Basic ${Buffer.from(`:${pat}`).toString('base64')}` };
   }
 
-  async validatePat(organization: string, pat: string) {
+  private async get<T>(url: string, pat: string, context: string): Promise<T> {
     try {
-        await this.getProjects(organization, pat);
-        return true;
-    } catch (e) {
-        return false;
+      const response = await axios.get<T>(url, { headers: this.headers(pat) });
+      return response.data;
+    } catch (error) {
+      logger.log('ERROR', `Error fetching ${context}`, {
+        error: errorMessage(error),
+        status: httpStatus(error),
+      });
+      throw error;
     }
   }
 
-  async getProjects(organization: string, pat: string) {
-    const url = `${adoBaseUrl()}/${organization}/_apis/projects?api-version=${ADO_API_VERSION}`;
+  async validatePat(organization: string, pat: string): Promise<boolean> {
     try {
-        logger.log('REQUEST', `Fetching projects from ${url}`);
-        const response = await axios.get(url, {
-            headers: { Authorization: this.getAuthHeader(pat) }
-        });
-        logger.log('INFO', `Fetched ${response.data.count} projects`, { count: response.data.count });
-        return response.data.value;
-    } catch (e: any) {
-        logger.log('ERROR', `Error fetching projects`, { error: e.message, response: e.response?.data });
-        throw e;
+      await this.getProjects(organization, pat);
+      return true;
+    } catch {
+      return false;
     }
   }
 
-  async getTeams(organization: string, projectId: string, pat: string) {
-    const url = `${adoBaseUrl()}/${organization}/_apis/projects/${projectId}/teams?api-version=${ADO_API_VERSION}`;
+  async getProjects(organization: string, pat: string): Promise<AdoProject[]> {
+    const url = `${baseUrl()}/${organization}/_apis/projects?api-version=${API_VERSION}`;
+    const data = await this.get<AdoList<AdoProject>>(url, pat, 'projects');
+    logger.log('INFO', `Fetched ${data.count} projects`);
+    return data.value;
+  }
+
+  async getTeams(organization: string, projectId: string, pat: string): Promise<AdoTeam[]> {
+    const url = `${baseUrl()}/${organization}/_apis/projects/${projectId}/teams?api-version=${API_VERSION}`;
+    return (await this.get<AdoList<AdoTeam>>(url, pat, 'teams')).value;
+  }
+
+  async getIterations(organization: string, project: string, team: string, pat: string): Promise<AdoIteration[]> {
+    const url = `${baseUrl()}/${organization}/${project}/${team}/_apis/work/teamsettings/iterations?api-version=${API_VERSION}`;
+    return (await this.get<AdoList<AdoIteration>>(url, pat, 'iterations')).value;
+  }
+
+  /** Area paths of a team, or null when they cannot be read (not fatal for a sync). */
+  async getTeamFieldValues(
+    organization: string,
+    project: string,
+    team: string,
+    pat: string,
+  ): Promise<AdoTeamFieldValues | null> {
+    const url = `${baseUrl()}/${organization}/${project}/${team}/_apis/work/teamsettings/teamfieldvalues?api-version=7.0`;
     try {
-        const response = await axios.get(url, {
-            headers: { Authorization: this.getAuthHeader(pat) }
-        });
-        return response.data.value;
-    } catch (e: any) {
-        logger.log('ERROR', `Error fetching teams`, { error: e.message });
-        throw e;
+      return await this.get<AdoTeamFieldValues>(url, pat, 'team field values');
+    } catch {
+      return null;
     }
   }
 
-  async getIterations(organization: string, project: string, team: string, pat: string) {
-    const url = `${adoBaseUrl()}/${organization}/${project}/${team}/_apis/work/teamsettings/iterations?api-version=${ADO_API_VERSION}`;
+  async getChangedWorkItems(
+    organization: string,
+    project: string,
+    workItemTypes: string[],
+    iterations: string[],
+    since: Date | null,
+    pat: string,
+  ): Promise<AdoWorkItemRef[]> {
+    const url = `${baseUrl()}/${organization}/${project}/_apis/wit/wiql?api-version=${API_VERSION}`;
+    const query = buildChangedItemsQuery(project, workItemTypes, iterations, since);
     try {
-        const response = await axios.get(url, {
-            headers: { Authorization: this.getAuthHeader(pat) }
-        });
-        return response.data.value;
-    } catch (e: any) {
-        logger.log('ERROR', `Error fetching iterations`, { error: e.message });
-        throw e;
+      logger.log('REQUEST', 'WIQL query', { query });
+      const response = await axios.post<{ workItems: AdoWorkItemRef[] }>(url, { query }, { headers: this.headers(pat) });
+      const items = response.data.workItems;
+      logger.log('INFO', `WIQL returned ${items.length} items`);
+      return items;
+    } catch (error) {
+      logger.log('ERROR', 'Error running WIQL query', {
+        error: errorMessage(error),
+        status: httpStatus(error),
+        response: httpBody(error),
+        query,
+      });
+      throw error;
     }
   }
 
-  async getTeamFieldValues(organization: string, project: string, team: string, pat: string) {
-    const url = `${adoBaseUrl()}/${organization}/${project}/${team}/_apis/work/teamsettings/teamfieldvalues?api-version=7.0`;
-    try {
-        const response = await axios.get(url, {
-            headers: { Authorization: this.getAuthHeader(pat) }
-        });
-        return response.data;
-    } catch (e: any) {
-        logger.log('ERROR', `Error fetching team field values`, { error: e.message });
-        return null;
+  async getWorkItemsDetails(organization: string, project: string, ids: number[], pat: string): Promise<AdoWorkItem[]> {
+    const items: AdoWorkItem[] = [];
+    for (let i = 0; i < ids.length; i += DETAILS_BATCH_SIZE) {
+      const batch = ids.slice(i, i + DETAILS_BATCH_SIZE).join(',');
+      const url = `${baseUrl()}/${organization}/${project}/_apis/wit/workitems?ids=${batch}&api-version=${API_VERSION}&$expand=all`;
+      items.push(...(await this.get<AdoList<AdoWorkItem>>(url, pat, 'work item details')).value);
     }
-  }
-  
-  async getChangedWorkItems(organization: string, project: string, workItemTypes: string[], iterations: string[], since: Date | null, pat: string) {
-    const url = `${adoBaseUrl()}/${organization}/${project}/_apis/wit/wiql?api-version=${ADO_API_VERSION}`;
-    
-    // ADO Error: "You cannot supply a time with the date when running a query using date precision."
-    // This happens because [System.ChangedDate] is treated as a Date in some contexts or locales.
-    // To avoid this, we use the date part only (yyyy-MM-dd).
-    // The PollingService will filter the specific updates based on the exact timestamp.
-    
-    // Use UTC date string to avoid timezone issues (yyyy-MM-dd)
-    // ADO uses @today or explicit date literals.
-    // If we just want changed items, maybe filtering by date is tricky if timezones are involved.
-    // Use date-fns format
-     // const dateStr = format(since, 'MM/dd/yyyy');
-     let whereClause = `[System.TeamProject] = '${project}'`;
-
-     if (since) {
-        const year = since.getFullYear();
-        const month = String(since.getMonth() + 1).padStart(2, '0');
-        const day = String(since.getDate()).padStart(2, '0');
-        const dateStr = `${month}/${day}/${year}`;
-        
-        console.log("DATE DEBUG V5:", { since, dateStr });
-        whereClause += ` AND [System.ChangedDate] >= '${dateStr}'`;
-     }
-    
-    if (workItemTypes && workItemTypes.length > 0) {
-        const typesStr = workItemTypes.map(t => `'${t}'`).join(',');
-        whereClause += ` AND [System.WorkItemType] IN (${typesStr})`;
-    }
-
-    if (iterations && iterations.length > 0) {
-        const iterationsStr = iterations.map(i => `'${i}'`).join(',');
-        whereClause += ` AND [System.IterationPath] IN (${iterationsStr})`;
-    }
-
-    const query = {
-        query: `SELECT [System.Id], [System.ChangedDate], [System.Title] FROM WorkItems WHERE ${whereClause} ORDER BY [System.ChangedDate] DESC`
-    };
-
-    try {
-        logger.log('REQUEST', `WIQL Query to ${url}`, { query: query.query });
-        const response = await axios.post(url, query, {
-            headers: { Authorization: this.getAuthHeader(pat) }
-        });
-        const items = response.data.workItems;
-        logger.log('INFO', `WIQL returned ${items.length} items`, { count: items.length, sampleIds: items.slice(0, 5).map((i:any) => i.id) });
-        return items;
-    } catch (e: any) {
-        logger.log('ERROR', 'Error fetching changed items', { 
-            error: e.message, 
-            response: e.response?.data, 
-            query: query.query,
-            status: e.response?.status
-        });
-        throw e;
-    }
+    return items;
   }
 
-  async getWorkItemsDetails(organization: string, project: string, ids: number[], pat: string) {
-      if (ids.length === 0) return [];
-      
-      const batchSize = 200;
-      let allItems: any[] = [];
-      
-      logger.log('INFO', `Fetching details for ${ids.length} items`);
+  async getWorkItemUpdates(organization: string, id: number, pat: string): Promise<AdoWorkItemUpdate[]> {
+    const url = `${baseUrl()}/${organization}/_apis/wit/workitems/${id}/updates?api-version=${API_VERSION}`;
+    return (await this.get<AdoList<AdoWorkItemUpdate>>(url, pat, `updates of work item ${id}`)).value;
+  }
 
-      try {
-          for (let i = 0; i < ids.length; i += batchSize) {
-              const chunk = ids.slice(i, i + batchSize);
-              const idsStr = chunk.join(',');
-              const url = `${adoBaseUrl()}/${organization}/${project}/_apis/wit/workitems?ids=${idsStr}&api-version=${ADO_API_VERSION}&$expand=all`;
-              
-              const response = await axios.get(url, {
-                  headers: { Authorization: this.getAuthHeader(pat) }
-              });
-              allItems = allItems.concat(response.data.value);
-          }
-          logger.log('INFO', `Fetched details for ${allItems.length} items`);
-          return allItems;
-      } catch (e: any) {
-          logger.log('ERROR', 'Error fetching item details', { error: e.message });
-          throw e;
-      }
-  }
-  
-  async getWorkItemUpdates(organization: string, id: number, pat: string) {
-      const url = `${adoBaseUrl()}/${organization}/_apis/wit/workitems/${id}/updates?api-version=${ADO_API_VERSION}`;
-      try {
-          const response = await axios.get(url, {
-              headers: { Authorization: this.getAuthHeader(pat) }
-          });
-          return response.data.value;
-      } catch (e: any) {
-          logger.log('ERROR', `Error fetching updates for item ${id}`, { error: e.message });
-          throw e;
-      }
-  }
-  async getWorkItem(organization: string, id: number, pat: string) {
-      const url = `${adoBaseUrl()}/${organization}/_apis/wit/workitems/${id}?api-version=${ADO_API_VERSION}&$expand=all`;
-      try {
-          const response = await axios.get(url, {
-              headers: { Authorization: this.getAuthHeader(pat) }
-          });
-          return response.data;
-      } catch (e: any) {
-          logger.log('ERROR', `Error fetching work item ${id}`, { error: e.message });
-          throw e;
-      }
+  async getWorkItem(organization: string, id: number, pat: string): Promise<AdoWorkItem> {
+    const url = `${baseUrl()}/${organization}/_apis/wit/workitems/${id}?api-version=${API_VERSION}&$expand=all`;
+    return this.get<AdoWorkItem>(url, pat, `work item ${id}`);
   }
 }
 

@@ -1,5 +1,5 @@
 import { Router, type Request, type Response } from 'express';
-import { logger } from '../services/logger.js';
+import { logger, type LogEntry } from '../services/logger.js';
 
 const router = Router();
 
@@ -9,7 +9,7 @@ router.get('/stream', (req: Request, res: Response) => {
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders();
 
-    const sendLog = (log: any) => {
+    const sendLog = (log: LogEntry) => {
         res.write(`data: ${JSON.stringify(log)}\n\n`);
     };
 

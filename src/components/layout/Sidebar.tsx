@@ -1,109 +1,44 @@
-import { useState, useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { NavLink, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
-import { 
-    LayoutDashboard, 
-    Settings, 
-    Home, 
-    ChevronRight, 
-    Users, 
-    Calendar, 
-    Filter,
-    LogOut,
-    RefreshCw,
-    Loader2
-} from 'lucide-react';
+import { Calendar, Filter, Home, LayoutDashboard, Loader2, RefreshCw, Settings, Users } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Separator } from '@/components/ui/separator';
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import api from '@/lib/api';
+import { useConfiguredTeams } from '@/hooks/useConfiguredTeams';
+import { parseList, type AdoIteration } from '@/types';
 
 export function Sidebar() {
     const location = useLocation();
     const navigate = useNavigate();
     const [searchParams, setSearchParams] = useSearchParams();
-    
-    const [teams, setTeams] = useState<any[]>([]);
-    const [iterations, setIterations] = useState<any[]>([]);
-    const [loading, setLoading] = useState(false);
+    const { config, teams } = useConfiguredTeams();
+    const [iterations, setIterations] = useState<AdoIteration[]>([]);
     const [syncing, setSyncing] = useState(false);
 
-    // Load available filters from config
+    const currentTeamId = searchParams.get('team');
+
+    // Sprints of the selected team. On a page load with ?team= in the URL the teams
+    // arrive after the first render, so this also re-runs when they do.
     useEffect(() => {
-        loadConfigFilters();
-    }, []);
-
-    const loadConfigFilters = async () => {
-        try {
-            const res = await api.get('/config');
-            if (res.data) {
-                // ... existing logic ...
-                if (res.data.organization && res.data.hasPatToken) {
-                    const projects = JSON.parse(res.data.selectedProjects || '[]');
-                    const selectedTeamIds = JSON.parse(res.data.selectedTeams || '[]');
-                    const selectedIterationPaths = JSON.parse(res.data.selectedIterations || '[]');
-
-                    if (projects.length > 0) {
-                        const allTeams = [];
-                        for (const proj of projects) {
-                             const pRes = await api.get('/ado/projects', { params: { organization: res.data.organization } });
-                             const pObj = pRes.data.projects.find((p: any) => p.name === proj);
-                             
-                             if (pObj) {
-                                 const tRes = await api.get('/ado/teams', { params: { organization: res.data.organization, projectId: pObj.id } });
-                                 const relevantTeams = tRes.data.teams.filter((t: any) => selectedTeamIds.includes(t.id));
-                                 allTeams.push(...relevantTeams.map((t: any) => ({...t, projectName: proj})));
-                             }
-                        }
-                        setTeams(allTeams);
-                    }
-                }
-            }
-        } catch (e) {
-            console.error("Failed to load sidebar filters", e);
-        }
-    };
-
-    // Load iterations when team changes in filter
-    useEffect(() => {
-        const currentTeamId = searchParams.get('team');
-        if (currentTeamId) {
-            loadIterationsForTeam(currentTeamId);
-        } else {
+        const team = teams.find(t => t.id === currentTeamId);
+        if (!team || !config) {
             setIterations([]);
+            return;
         }
-        // teams: on a page load with ?team= in the URL, teams arrive after the first run
-    }, [searchParams, teams]);
-
-    const loadIterationsForTeam = async (teamId: string) => {
-        const team = teams.find(t => t.id === teamId);
-        if (!team) return;
-
-        try {
-            const res = await api.get('/config');
-            if (res.data) {
-                 const iRes = await api.get('/ado/iterations', { 
-                    params: { 
-                        organization: res.data.organization, 
-                        project: team.projectName, 
-                        team: team.id 
-                    } 
-                });
-                const configuredIterations = JSON.parse(res.data.selectedIterations || '[]');
-                const relevant = iRes.data.iterations.filter((i: any) => configuredIterations.includes(i.path));
-                setIterations(relevant);
-            }
-        } catch (e) {
-            console.error(e);
-        }
-    };
+        let cancelled = false;
+        const configured = parseList(config.selectedIterations);
+        api.get<{ iterations: AdoIteration[] }>('/ado/iterations', { params: { project: team.projectName, team: team.id } })
+            .then(({ data }) => {
+                if (!cancelled) setIterations(data.iterations.filter(i => configured.includes(i.path)));
+            })
+            .catch(error => console.error('Failed to load sprints', error));
+        return () => {
+            cancelled = true;
+        };
+    }, [currentTeamId, teams, config]);
 
     const updateFilter = (key: string, value: string) => {
         const newParams = new URLSearchParams(searchParams);
@@ -112,13 +47,9 @@ export function Sidebar() {
         } else {
             newParams.delete(key);
         }
-        
-        if (key === 'team') {
-            newParams.delete('iteration');
-        }
+        if (key === 'team') newParams.delete('iteration');
 
         setSearchParams(newParams);
-        
         if (location.pathname !== '/dashboard' && location.pathname !== '/changes') {
             navigate(`/dashboard?${newParams.toString()}`);
         }
@@ -128,10 +59,10 @@ export function Sidebar() {
         setSyncing(true);
         try {
             await api.post('/polling');
-            // Refresh current page data
             window.location.reload();
-        } catch (e) {
-            alert('Sync failed');
+        } catch (error) {
+            console.error('Sync failed', error);
+            alert('Sync failed. See the server logs for details.');
         } finally {
             setSyncing(false);
         }

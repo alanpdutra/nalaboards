@@ -7,11 +7,13 @@ import { Loader2, RefreshCw, Clock } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { DashboardStats } from '@/components/DashboardStats';
 import { ChangesTable } from '@/components/ChangesTable';
+import { isAxiosError } from 'axios';
+import type { MonitoringConfig } from '@/types';
 
 export default function Dashboard() {
   const [searchParams] = useSearchParams();
   const [polling, setPolling] = useState(false);
-  const [config, setConfig] = useState<any>(null);
+  const [config, setConfig] = useState<MonitoringConfig | null>(null);
   const [nextSync, setNextSync] = useState<Date | null>(null);
   
   const iterationPath = searchParams.get('iteration');
@@ -34,7 +36,7 @@ export default function Dashboard() {
 
   const loadConfig = async () => {
       try {
-          const res = await api.get('/config');
+          const res = await api.get<MonitoringConfig | null>('/config');
           if (res.data) {
               setConfig(res.data);
               if (res.data.lastPoll && res.data.pollingInterval) {
@@ -55,8 +57,9 @@ export default function Dashboard() {
           await loadConfig();
           // Force reload to update stats and table
           window.location.reload(); 
-      } catch (e: any) {
-          alert(e?.response?.data?.error || 'Sync failed');
+      } catch (error) {
+          const message = isAxiosError<{ error?: string }>(error) ? error.response?.data?.error : undefined;
+          alert(message || 'Sync failed');
           setPolling(false);
       }
   };

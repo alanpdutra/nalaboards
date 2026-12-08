@@ -1,58 +1,64 @@
-import { Router, type Request, type Response } from 'express'
-import { prisma } from '../lib/prisma.js'
+import type { MonitoringConfig } from '@prisma/client';
+import { Router } from 'express';
+import { sendError } from '../lib/http.js';
+import { prisma } from '../lib/prisma.js';
 
-const router = Router()
+const router = Router();
 
-router.get('/', async (req: Request, res: Response): Promise<void> => {
-    try {
-        const config = await prisma.monitoringConfig.findFirst();
-        if (!config) {
-            res.json(null);
-            return;
-        }
-        // Never send the PAT to the browser; ADO routes use the stored one server-side
-        const { patToken, ...safeConfig } = config;
-        res.json({ ...safeConfig, hasPatToken: !!patToken });
-    } catch (e: any) {
-        res.status(500).json({ error: e.message });
-    }
+interface ConfigBody {
+  organization?: string;
+  patToken?: string;
+  selectedProjects?: string[] | string;
+  selectedTeams?: string[] | string;
+  selectedIterations?: string[] | string;
+  monitoredFields?: string[] | string;
+  workItemTypes?: string[] | string;
+  pollingInterval?: number | string;
+}
+
+/** Never send the PAT to the browser; the ADO routes use the stored one server-side. */
+function withoutPat({ patToken, ...config }: MonitoringConfig) {
+  return { ...config, hasPatToken: !!patToken };
+}
+
+const asJson = (value: string[] | string | undefined) => (Array.isArray(value) ? JSON.stringify(value) : value);
+
+router.get('/', async (_req, res) => {
+  try {
+    const config = await prisma.monitoringConfig.findFirst();
+    res.json(config ? withoutPat(config) : null);
+  } catch (error) {
+    sendError(res, error);
+  }
 });
 
-router.post('/', async (req: Request, res: Response): Promise<void> => {
-    const data = req.body;
-    try {
-        const existing = await prisma.monitoringConfig.findFirst();
-        
-        // Helper to stringify if array
-        const str = (val: any) => Array.isArray(val) ? JSON.stringify(val) : val;
-
-        const cleanData = {
-            organization: data.organization,
-            // Empty PAT field means "keep the stored one"
-            patToken: data.patToken || existing?.patToken,
-            selectedProjects: str(data.selectedProjects),
-            selectedTeams: str(data.selectedTeams),
-            selectedIterations: str(data.selectedIterations),
-            monitoredFields: str(data.monitoredFields),
-            workItemTypes: str(data.workItemTypes),
-            pollingInterval: data.pollingInterval ? Number(data.pollingInterval) : undefined
-        };
-
-        if (existing) {
-            const { patToken, ...updated } = await prisma.monitoringConfig.update({
-                where: { id: existing.id },
-                data: cleanData
-            });
-            res.json({ ...updated, hasPatToken: !!patToken });
-        } else {
-             const { patToken, ...created } = await prisma.monitoringConfig.create({
-                data: cleanData as any // Types might be strict
-            });
-            res.json({ ...created, hasPatToken: !!patToken });
-        }
-    } catch (e: any) {
-        res.status(500).json({ error: e.message });
+router.post('/', async (req, res) => {
+  const body = req.body as ConfigBody;
+  try {
+    const existing = await prisma.monitoringConfig.findFirst();
+    // An empty PAT field means "keep the stored one".
+    const patToken = body.patToken || existing?.patToken;
+    if (!body.organization || !patToken) {
+      res.status(400).json({ error: 'Organization and PAT are required' });
+      return;
     }
+    const data = {
+      organization: body.organization,
+      patToken,
+      selectedProjects: asJson(body.selectedProjects),
+      selectedTeams: asJson(body.selectedTeams),
+      selectedIterations: asJson(body.selectedIterations),
+      monitoredFields: asJson(body.monitoredFields),
+      workItemTypes: asJson(body.workItemTypes),
+      pollingInterval: body.pollingInterval ? Number(body.pollingInterval) : undefined,
+    };
+    const saved = existing
+      ? await prisma.monitoringConfig.update({ where: { id: existing.id }, data })
+      : await prisma.monitoringConfig.create({ data });
+    res.json(withoutPat(saved));
+  } catch (error) {
+    sendError(res, error);
+  }
 });
 
 export default router;

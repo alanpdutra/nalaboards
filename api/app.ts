@@ -1,16 +1,10 @@
-/**
- * This is a API server
- */
-
 import express, {
   type Request,
   type Response,
   type NextFunction,
 } from 'express'
 import cors from 'cors'
-import path from 'path'
 import dotenv from 'dotenv'
-import { fileURLToPath } from 'url'
 import authRoutes from './routes/auth.js'
 import adoRoutes from './routes/ado.js'
 import configRoutes from './routes/config.js'
@@ -18,10 +12,6 @@ import dataRoutes from './routes/data.js'
 import pollingRoutes from './routes/polling.js'
 import logsRoutes from './routes/logs.js'
 import { logger } from './services/logger.js'
-
-// for esm mode
-const __filename = fileURLToPath(import.meta.url)
-const __dirname = path.dirname(__filename)
 
 // load env
 dotenv.config()
@@ -60,7 +50,7 @@ app.use('/api/logs', logsRoutes)
  */
 app.use(
   '/api/health',
-  (req: Request, res: Response, next: NextFunction): void => {
+  (_req: Request, res: Response): void => {
     res.status(200).json({
       success: true,
       message: 'ok',
@@ -71,7 +61,8 @@ app.use(
 /**
  * error handler middleware
  */
-app.use((error: Error, req: Request, res: Response, next: NextFunction) => {
+app.use((error: Error, _req: Request, res: Response, _next: NextFunction) => {
+  logger.log('ERROR', 'Unhandled error', { error: error.message })
   res.status(500).json({
     success: false,
     error: 'Server internal error',
@@ -81,7 +72,7 @@ app.use((error: Error, req: Request, res: Response, next: NextFunction) => {
 /**
  * 404 handler
  */
-app.use((req: Request, res: Response) => {
+app.use((_req: Request, res: Response) => {
   res.status(404).json({
     success: false,
     error: 'API not found',

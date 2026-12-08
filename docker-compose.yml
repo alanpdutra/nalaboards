@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: nalalabs-boards-api
+    container_name: nalaboards-api
     working_dir: /app
     command: sh -c "npx prisma migrate deploy && npm run server:dev"
     environment:
@@ -21,7 +21,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: nalalabs-boards-web
+    container_name: nalaboards-web
     working_dir: /app
     command: npm run client:dev -- --host 0.0.0.0 --port 5173
     environment:

@@ -1,9 +1,10 @@
-import { Router, type Request, type Response } from 'express'
+import { Router } from 'express'
+import { sendError } from '../lib/http.js'
 import { pollingService } from '../services/polling.js'
 
 const router = Router()
 
-router.post('/', async (req: Request, res: Response): Promise<void> => {
+router.post('/', async (_req, res) => {
     try {
         const { errors } = await pollingService.pollAllConfigs(true); // Manual sync
         if (errors.length > 0) {
@@ -11,8 +12,8 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
             return;
         }
         res.json({ success: true, message: 'Polling completed' });
-    } catch (e: any) {
-        res.status(500).json({ error: e.message });
+    } catch (error) {
+        sendError(res, error);
     }
 });
 

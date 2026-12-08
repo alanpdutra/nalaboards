@@ -1,302 +1,225 @@
-import { prisma } from '../lib/prisma';
-import { adoService } from './ado';
-import { logger } from './logger';
-import { parseISO, isAfter } from 'date-fns';
+import type { MonitoringConfig } from '@prisma/client';
+import { isAfter, parseISO } from 'date-fns';
+import { errorMessage, httpStatus } from '../lib/errors.js';
+import { prisma } from '../lib/prisma.js';
+import type { AdoFieldValue, AdoWorkItem, AdoWorkItemUpdate } from '../types/ado.js';
+import { adoService } from './ado.js';
+import { logger } from './logger.js';
+
+const DEFAULT_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** Area path -> team id. */
+export type TeamAreaPaths = Map<string, string>;
+
+export interface SyncScope {
+  project: string;
+  types: string[];
+  iterations: string[];
+  monitoredFields: string[];
+  since: Date;
+  teamAreaPaths: TeamAreaPaths;
+}
+
+export function parseList(json: string | null): string[] {
+  if (!json) return [];
+  const parsed: unknown = JSON.parse(json);
+  return Array.isArray(parsed) ? parsed.map(String) : [];
+}
+
+/** Text stored for a field value. 0 and false are real values (e.g. Remaining Work 1 -> 0). */
+export function formatValue(value: AdoFieldValue): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'object') return value.displayName || value.name || JSON.stringify(value);
+  return String(value);
+}
+
+/** Team owning an area path: exact match first, then the most specific parent path. */
+export function resolveTeam(areaPath: string, teamAreaPaths: TeamAreaPaths): string | null {
+  const exact = teamAreaPaths.get(areaPath);
+  if (exact) return exact;
+  const parents = [...teamAreaPaths.keys()].sort((a, b) => b.length - a.length);
+  const parent = parents.find(path => areaPath.startsWith(`${path}\\`));
+  return parent ? (teamAreaPaths.get(parent) ?? null) : null;
+}
+
+function asText(value: AdoFieldValue): string | null {
+  return value === null || value === undefined ? null : formatValue(value);
+}
+
+function asNumber(value: AdoFieldValue): number | null {
+  return typeof value === 'number' ? value : null;
+}
 
 export class PollingService {
-  // Last failed attempt per config. lastPoll only advances on success, so without
-  // this a failing config (e.g. expired PAT) would be retried on every cron tick.
+  // Last failed attempt per config. lastPoll only advances on success, so without this
+  // a failing config (e.g. expired PAT) would be retried on every cron tick.
   private lastFailure = new Map<number, Date>();
 
-  async pollAllConfigs(isManual: boolean = false): Promise<{ errors: string[] }> {
-    logger.log('INFO', "Starting scheduled poll...", { isManual });
-    const configs = await prisma.monitoringConfig.findMany();
+  async pollAllConfigs(isManual = false): Promise<{ errors: string[] }> {
+    logger.log('INFO', 'Starting poll', { isManual });
     const errors: string[] = [];
-    for (const config of configs) {
-        if (!isManual) {
-            const intervalMs = (config.pollingInterval || 300) * 1000;
-            const failedAt = this.lastFailure.get(config.id);
-            const lastAttempt = [config.lastPoll, failedAt]
-                .filter((d): d is Date => !!d)
-                .sort((a, b) => b.getTime() - a.getTime())[0];
-            if (lastAttempt) {
-                const nextPoll = new Date(lastAttempt.getTime() + intervalMs);
-                if (new Date() < nextPoll) {
-                    logger.log('INFO', `Skipping poll for config ${config.id}: Next poll at ${nextPoll.toISOString()}`);
-                    continue;
-                }
-            }
-        }
-        const error = await this.pollConfig(config, isManual);
-        if (error) errors.push(error);
+    for (const config of await prisma.monitoringConfig.findMany()) {
+      if (!isManual && !this.isDue(config)) continue;
+      const error = await this.pollConfig(config, isManual);
+      if (error) errors.push(error);
     }
-    logger.log('INFO', "Poll finished.", { errors: errors.length });
+    logger.log('INFO', 'Poll finished', { errors: errors.length });
     return { errors };
   }
 
-  /** Returns an error message when the sync failed, null on success. */
-  async pollConfig(config: any, isManual: boolean = false): Promise<string | null> {
+  private isDue(config: MonitoringConfig): boolean {
+    const intervalMs = (config.pollingInterval || 300) * 1000;
+    const attempts = [config.lastPoll, this.lastFailure.get(config.id)].filter((d): d is Date => !!d);
+    if (attempts.length === 0) return true;
+    const lastAttempt = Math.max(...attempts.map(d => d.getTime()));
+    const nextPoll = new Date(lastAttempt + intervalMs);
+    if (new Date() < nextPoll) {
+      logger.log('INFO', `Skipping config ${config.id}: next poll at ${nextPoll.toISOString()}`);
+      return false;
+    }
+    return true;
+  }
+
+  /** Returns an error message when the sync fails, null on success. */
+  async pollConfig(config: MonitoringConfig, isManual = false): Promise<string | null> {
     if (!config.patToken || !config.organization) return 'Organization and PAT are not configured';
 
     try {
-        const projects = config.selectedProjects ? JSON.parse(config.selectedProjects) : [];
-        const types = config.workItemTypes ? JSON.parse(config.workItemTypes) : [];
-        const monitoredFields = config.monitoredFields ? JSON.parse(config.monitoredFields) : [];
-        const iterations = config.selectedIterations ? JSON.parse(config.selectedIterations) : [];
-        
-        // Use lastPoll date or default to 30 days ago if never polled
-        const lastPoll = config.lastPoll ? new Date(config.lastPoll) : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+      const since = config.lastPoll ?? new Date(Date.now() - DEFAULT_LOOKBACK_MS);
+      const selectedTeams = parseList(config.selectedTeams);
 
-        const selectedTeams = config.selectedTeams ? JSON.parse(config.selectedTeams) : [];
-
-        for (const project of projects) {
-            // Check if we have any data for this project
-            const existingItems = await prisma.workItem.count({ where: { project } });
-            
-            // If no data and not manual, skip
-            if (existingItems === 0 && !isManual) {
-                logger.log('INFO', `Skipping auto-sync for ${project} (no existing data). Manual sync required first.`);
-                continue;
-            }
-
-            // Fetch Team Area Paths for this project
-            const teamAreaPaths = new Map<string, string>(); // AreaPath -> TeamID
-            
-            // We need to find which of the selectedTeams belong to this project.
-            const projectTeams = await adoService.getTeams(config.organization, project, config.patToken);
-            const projectSelectedTeams = projectTeams.filter((t: any) => selectedTeams.includes(t.id));
-
-            logger.log('INFO', `Project ${project}: Found ${projectSelectedTeams.length} configured teams out of ${selectedTeams.length} total selected.`);
-
-            for (const team of projectSelectedTeams) {
-                const teamValues = await adoService.getTeamFieldValues(config.organization, project, team.id, config.patToken);
-                if (teamValues && teamValues.values) {
-                    for (const val of teamValues.values) {
-                        // val.value is the Area Path (e.g. "Project\Team")
-                        teamAreaPaths.set(val.value, team.id);
-                        logger.log('INFO', `Mapped Team '${team.name}' to Area Path '${val.value}' (Include Children: ${val.includeChildren})`);
-                    }
-                }
-            }
-
-            await this.syncScope(config, project, types, iterations, monitoredFields, lastPoll, teamAreaPaths);
+      for (const project of parseList(config.selectedProjects)) {
+        // The first sync of a project is always manual; the scheduler only keeps it up to date.
+        if (!isManual && (await prisma.workItem.count({ where: { project } })) === 0) {
+          logger.log('INFO', `Skipping auto-sync for ${project}: no data yet, run a manual sync first`);
+          continue;
         }
-        
-        // Update lastPoll only if we actually tried to sync something or if it was manual
-        // Actually, if we skipped all projects, maybe we shouldn't update lastPoll?
-        // But if we updated some, we should.
-        // For simplicity, let's update it. If user didn't sync manually, lastPoll stays old, which is fine.
-        // Wait, if I skip, I shouldn't update lastPoll, otherwise next time it might think it's up to date?
-        // Actually lastPoll is used for "since" query.
-        
-        await prisma.monitoringConfig.update({
-            where: { id: config.id },
-            data: { lastPoll: new Date() }
+        await this.syncScope(config, {
+          project,
+          types: parseList(config.workItemTypes),
+          iterations: parseList(config.selectedIterations),
+          monitoredFields: parseList(config.monitoredFields),
+          since,
+          teamAreaPaths: await this.teamAreaPaths(config, project, selectedTeams),
         });
-        this.lastFailure.delete(config.id);
-        return null;
+      }
 
-    } catch (e: any) {
-        logger.log('ERROR', `Error polling config ${config.id}`, { error: e.message });
-        this.lastFailure.set(config.id, new Date());
-        const status = e.response?.status;
-        if (status === 401 || status === 403) {
-            return `Azure DevOps rejected the credentials (HTTP ${status}). Check the PAT on the Configuration page.`;
-        }
-        return `Sync failed: ${e.message}`;
+      await prisma.monitoringConfig.update({ where: { id: config.id }, data: { lastPoll: new Date() } });
+      this.lastFailure.delete(config.id);
+      return null;
+    } catch (error) {
+      logger.log('ERROR', `Error polling config ${config.id}`, { error: errorMessage(error) });
+      this.lastFailure.set(config.id, new Date());
+      const status = httpStatus(error);
+      if (status === 401 || status === 403) {
+        return `Azure DevOps rejected the credentials (HTTP ${status}). Check the PAT on the Configuration page.`;
+      }
+      return `Sync failed: ${errorMessage(error)}`;
     }
   }
 
-  async syncScope(config: any, project: string, types: string[], iterations: string[], monitoredFields: string[], since: Date, teamAreaPaths: Map<string, string>) {
-      logger.log('INFO', `Syncing project: ${project}`, { since: since.toISOString() });
-      
-      // Split iterations into new and existing to determine sync strategy
-      const existingIterations: string[] = [];
-      const newIterations: string[] = [];
+  private async teamAreaPaths(config: MonitoringConfig, project: string, selectedTeams: string[]): Promise<TeamAreaPaths> {
+    const map: TeamAreaPaths = new Map();
+    const teams = (await adoService.getTeams(config.organization, project, config.patToken)).filter(t =>
+      selectedTeams.includes(t.id),
+    );
+    for (const team of teams) {
+      const values = await adoService.getTeamFieldValues(config.organization, project, team.id, config.patToken);
+      for (const { value } of values?.values ?? []) map.set(value, team.id);
+    }
+    logger.log('INFO', `Project ${project}: ${teams.length} selected teams, ${map.size} area paths`);
+    return map;
+  }
 
-      // Check DB for each iteration
-      for (const iter of iterations) {
-          // Check if we have any work items for this iteration in this project
-          const count = await prisma.workItem.count({
-              where: {
-                  project: project,
-                  iteration: iter
-              }
-          });
-          
-          if (count > 0) {
-              existingIterations.push(iter);
-          } else {
-              newIterations.push(iter);
-          }
-      }
+  async syncScope(config: MonitoringConfig, scope: SyncScope): Promise<void> {
+    const { project, types, iterations, since } = scope;
 
-      logger.log('INFO', `Project ${project}: ${existingIterations.length} existing iterations (sync since ${since.toISOString()}), ${newIterations.length} new iterations (full sync).`);
+    // Iterations already in the database sync incrementally; new ones bring their full history.
+    const known: string[] = [];
+    const fresh: string[] = [];
+    for (const iteration of iterations) {
+      const count = await prisma.workItem.count({ where: { project, iteration } });
+      (count > 0 ? known : fresh).push(iteration);
+    }
+    logger.log('INFO', `Syncing ${project}: ${known.length} known iterations, ${fresh.length} new`);
 
-      let allItems: any[] = [];
+    const refs = [
+      ...(known.length ? await adoService.getChangedWorkItems(config.organization, project, types, known, since, config.patToken) : []),
+      ...(fresh.length ? await adoService.getChangedWorkItems(config.organization, project, types, fresh, null, config.patToken) : []),
+    ];
+    const ids = [...new Set(refs.map(r => r.id))];
+    if (ids.length === 0) return;
 
-      // 1. Fetch items for existing iterations (using since date)
-      if (existingIterations.length > 0) {
-          const existingItems = await adoService.getChangedWorkItems(
-              config.organization, 
-              project, 
-              types, 
-              existingIterations,
-              since,
-              config.patToken
-          );
-          allItems = allItems.concat(existingItems);
-      }
+    const details = await adoService.getWorkItemsDetails(config.organization, project, ids, config.patToken);
+    const freshSet = new Set(fresh);
+    let changes = 0;
+    for (const item of details) {
+      changes += await this.syncWorkItem(config, item, scope, freshSet);
+    }
+    logger.log('INFO', `Synced ${project}: ${details.length} items, ${changes} new changes`);
+  }
 
-      // 2. Fetch items for new iterations (full history - no date filter)
-      if (newIterations.length > 0) {
-           logger.log('INFO', `Fetching full history for new iterations: ${newIterations.join(', ')}`);
-           const newItems = await adoService.getChangedWorkItems(
-              config.organization, 
-              project, 
-              types, 
-              newIterations,
-              null, // No date filter for new iterations
-              config.patToken
-          );
-          allItems = allItems.concat(newItems);
-      }
-      
-      // Deduplicate items by ID
-      const uniqueItemsMap = new Map();
-      for (const item of allItems) {
-          uniqueItemsMap.set(item.id, item);
-      }
-      const items = Array.from(uniqueItemsMap.values());
-      const newIterationsSet = new Set(newIterations);
+  private async syncWorkItem(
+    config: MonitoringConfig,
+    item: AdoWorkItem,
+    scope: SyncScope,
+    freshIterations: Set<string>,
+  ): Promise<number> {
+    const f = item.fields;
+    const iteration = asText(f['System.IterationPath']);
+    const data = {
+      adoId: item.id,
+      project: formatValue(f['System.TeamProject']),
+      team: resolveTeam(formatValue(f['System.AreaPath']), scope.teamAreaPaths),
+      iteration,
+      workItemType: formatValue(f['System.WorkItemType']),
+      title: formatValue(f['System.Title']),
+      state: asText(f['System.State']),
+      assignedTo: asText(f['System.AssignedTo']),
+      remainingWork: asNumber(f['Microsoft.VSTS.Scheduling.RemainingWork']),
+      effort: asNumber(f['Microsoft.VSTS.Scheduling.Effort']) ?? asNumber(f['Microsoft.VSTS.Scheduling.StoryPoints']),
+    };
+    const dbItem = await prisma.workItem.upsert({ where: { adoId: item.id }, update: data, create: data });
 
-      logger.log('INFO', `Found ${items.length} total unique items to process in ${project}`);
+    const fullHistory = iteration !== null && freshIterations.has(iteration);
+    const updates = await adoService.getWorkItemUpdates(config.organization, item.id, config.patToken);
+    let created = 0;
+    for (const update of updates) {
+      created += await this.recordUpdate(dbItem.id, update, scope, fullHistory);
+    }
+    return created;
+  }
 
-      const ids = items.map((i: any) => i.id);
-      if (ids.length === 0) return;
+  private async recordUpdate(
+    workItemId: number,
+    update: AdoWorkItemUpdate,
+    scope: SyncScope,
+    fullHistory: boolean,
+  ): Promise<number> {
+    const when = update.fields?.['System.ChangedDate']?.newValue ?? update.revisedDate;
+    if (typeof when !== 'string' || !update.fields) return 0;
+    const changedAt = parseISO(when);
+    if (!fullHistory && !isAfter(changedAt, scope.since)) return 0;
 
-      const details = await adoService.getWorkItemsDetails(config.organization, project, ids, config.patToken);
-      
-      let updatesCount = 0;
-      let changesCount = 0;
-
-      for (const item of details) {
-          // Determine Team
-          const areaPath = item.fields['System.AreaPath'];
-          const itemIteration = item.fields['System.IterationPath'];
-          const isNewIterationItem = newIterationsSet.has(itemIteration);
-          
-          let teamId = null;
-          
-          // Debug Area Path matching
-          // logger.log('INFO', `Matching AreaPath '${areaPath}' against ${teamAreaPaths.size} configured teams`);
-
-          // Exact match
-          if (teamAreaPaths.has(areaPath)) {
-              teamId = teamAreaPaths.get(areaPath);
-          } else {
-              // Prefix match (for includeChildren scenarios - simple implementation)
-              // We check if any configured area path is a prefix of the item's area path
-              // Sort by length descending to match the most specific path first
-              const sortedPaths = Array.from(teamAreaPaths.keys()).sort((a, b) => b.length - a.length);
-              
-              for (const path of sortedPaths) {
-                  // Check for "Path" or "Path\SubPath"
-                  if (areaPath === path || areaPath.startsWith(path + '\\')) {
-                      teamId = teamAreaPaths.get(path);
-                      break; 
-                  }
-              }
-          }
-          
-          if (!teamId) {
-             // logger.log('WARN', `Could not map AreaPath '${areaPath}' to any configured team.`);
-          }
-
-          // ... (rest of the logic)
-          const changedDate = parseISO(item.fields['System.ChangedDate']);
-          
-          // Upsert WorkItem
-          const workItemData = {
-              adoId: item.id,
-              project: item.fields['System.TeamProject'],
-              team: teamId, 
-              iteration: item.fields['System.IterationPath'],
-              workItemType: item.fields['System.WorkItemType'],
-              title: item.fields['System.Title'],
-              state: item.fields['System.State'],
-              assignedTo: item.fields['System.AssignedTo']?.displayName || item.fields['System.AssignedTo'] || null,
-              remainingWork: item.fields['Microsoft.VSTS.Scheduling.RemainingWork'] || null,
-              effort: item.fields['Microsoft.VSTS.Scheduling.Effort'] || item.fields['Microsoft.VSTS.Scheduling.StoryPoints'] || null,
-          };
-
-          const dbItem = await prisma.workItem.upsert({
-              where: { adoId: item.id },
-              update: { ...workItemData, updatedAt: new Date() }, 
-              create: workItemData
-          });
-          updatesCount++;
-
-          // Fetch updates history
-          const updates = await adoService.getWorkItemUpdates(config.organization, item.id, config.patToken);
-          
-          logger.log('INFO', `Item ${item.id} has ${updates.length} updates`);
-
-          for (const update of updates) {
-              const updateDateStr = update.fields?.['System.ChangedDate']?.newValue || update.revisedDate;
-              if (!updateDateStr) continue;
-              
-              const updateDate = parseISO(updateDateStr);
-              
-              const isRecent = isNewIterationItem || isAfter(updateDate, since);
-              // logger.log('INFO', `Checking update for ${item.id}: Date=${updateDateStr}, Since=${since.toISOString()}, IsRecent=${isRecent}`);
-
-              if (isRecent) {
-                  // Process fields
-                  if (update.fields) {
-                      for (const [fieldName, change] of Object.entries(update.fields) as [string, any][]) {
-                          // logger.log('INFO', `Checking field ${fieldName}. Monitored: ${monitoredFields.join(',')}`);
-                          if (monitoredFields.includes(fieldName) || monitoredFields.length === 0) {
-                              
-                              const formatValue = (val: any) => {
-                                  // 0 and false are real values (e.g. Remaining Work 1 -> 0)
-                                  if (val === null || val === undefined) return '';
-                                  if (typeof val === 'object') {
-                                      return val.displayName || val.name || JSON.stringify(val);
-                                  }
-                                  return String(val);
-                              };
-
-                              // Check for duplicates before creating
-                              const existingChange = await prisma.workItemChange.findFirst({
-                                  where: {
-                                      workItemId: dbItem.id,
-                                      fieldName: fieldName,
-                                      changedAt: updateDate
-                                  }
-                              });
-
-                              if (!existingChange) {
-                                  await prisma.workItemChange.create({
-                                      data: {
-                                          workItemId: dbItem.id,
-                                          fieldName: fieldName,
-                                          oldValue: formatValue(change.oldValue),
-                                          newValue: formatValue(change.newValue),
-                                          changedBy: update.revisedBy?.displayName || update.revisedBy?.name || 'System', 
-                                          changedAt: updateDate,
-                                          changeType: 'update'
-                                      }
-                                  });
-                                  changesCount++;
-                              }
-                          }
-                      }
-                  }
-              }
-          }
-      }
-      logger.log('INFO', `Synced ${project}: ${updatesCount} items updated, ${changesCount} changes recorded.`);
+    let created = 0;
+    for (const [fieldName, change] of Object.entries(update.fields)) {
+      if (scope.monitoredFields.length > 0 && !scope.monitoredFields.includes(fieldName)) continue;
+      const exists = await prisma.workItemChange.findFirst({ where: { workItemId, fieldName, changedAt } });
+      if (exists) continue;
+      await prisma.workItemChange.create({
+        data: {
+          workItemId,
+          fieldName,
+          oldValue: formatValue(change.oldValue),
+          newValue: formatValue(change.newValue),
+          changedBy: update.revisedBy?.displayName || update.revisedBy?.name || 'System',
+          changedAt,
+          changeType: 'update',
+        },
+      });
+      created++;
+    }
+    return created;
   }
 }
 

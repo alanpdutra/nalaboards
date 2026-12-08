@@ -1,15 +1,12 @@
 import { useEffect } from 'react';
-import { useLogStore } from '@/store/logStore';
+import { useLogStore, type LogEntry } from '@/store/logStore';
 
 export function LogManager() {
-  const { addLog } = useLogStore();
+  const addLog = useLogStore(state => state.addLog);
 
   useEffect(() => {
-    let eventSource: EventSource | null = null;
+    const eventSource = new EventSource('/api/logs/stream');
 
-    // Connect to SSE immediately
-    eventSource = new EventSource('/api/logs/stream');
-    
     eventSource.onopen = () => {
         addLog({
             id: 'sys-open-' + Date.now(),
@@ -21,24 +18,18 @@ export function LogManager() {
 
     eventSource.onmessage = (event) => {
         try {
-            const log = JSON.parse(event.data);
-            addLog(log);
-        } catch (e) {
-            // Ignore keep-alive
+            addLog(JSON.parse(event.data) as LogEntry);
+        } catch {
+            // keep-alive comments are not JSON
         }
     };
 
     eventSource.onerror = () => {
-        eventSource?.close();
-        // Retry logic could be here, but browser usually retries SSE
+        eventSource.close();
     };
 
-    return () => {
-        if (eventSource) {
-            eventSource.close();
-        }
-    };
-  }, []); // Run once on mount
+    return () => eventSource.close();
+  }, [addLog]);
 
   return null; // Headless component
 }
